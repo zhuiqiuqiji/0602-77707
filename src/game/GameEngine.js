@@ -53,15 +53,17 @@ export class GameEngine {
   }
 
   setupInput() {
-    window.addEventListener('keydown', (e) => {
+    this._onKeyDown = (e) => {
       this.keys[e.key.toLowerCase()] = true
       if (e.key === ' ' && this.state === GAME_STATE.PLAYING) {
         this.tryHitBall(0)
       }
-    })
-    window.addEventListener('keyup', (e) => {
+    }
+    this._onKeyUp = (e) => {
       this.keys[e.key.toLowerCase()] = false
-    })
+    }
+    window.addEventListener('keydown', this._onKeyDown)
+    window.addEventListener('keyup', this._onKeyUp)
   }
 
   initGame() {
@@ -194,12 +196,12 @@ export class GameEngine {
     }
   }
 
-  updatePlayers() {
+  updatePlayers(dt) {
     for (const player of this.players) {
       if (player.eliminated) continue
 
-      player.x += player.vx
-      player.y += player.vy
+      player.x += player.vx * dt
+      player.y += player.vy * dt
 
       const collision = circleOctagonCollision(player.x, player.y, player.radius, this.octagonVertices)
       if (collision.collided) {
@@ -226,11 +228,11 @@ export class GameEngine {
     }
   }
 
-  updateBall() {
+  updateBall(dt) {
     const ball = this.ball
 
-    ball.vx *= BALL_FRICTION
-    ball.vy *= BALL_FRICTION
+    ball.vx *= Math.pow(BALL_FRICTION, dt)
+    ball.vy *= Math.pow(BALL_FRICTION, dt)
 
     const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy)
     if (speed < BALL_MIN_SPEED) {
@@ -242,8 +244,8 @@ export class GameEngine {
       ball.vy = (ball.vy / speed) * BALL_MAX_SPEED
     }
 
-    ball.x += ball.vx
-    ball.y += ball.vy
+    ball.x += ball.vx * dt
+    ball.y += ball.vy * dt
 
     const collision = circleOctagonCollision(ball.x, ball.y, ball.radius, this.octagonVertices)
     if (collision.collided) {
@@ -263,10 +265,9 @@ export class GameEngine {
 
       const bColl = circleCircleCollision(ball.x, ball.y, ball.radius, player.x, player.y, player.radius)
       if (bColl.collided) {
-        const hitY = Math.abs(ball.y - player.y)
         const kneeThreshold = player.radius * 0.65
 
-        if (hitY > kneeThreshold && ball.lastHitBy !== player.id) {
+        if (ball.y > player.y + kneeThreshold && ball.lastHitBy !== player.id) {
           this.eliminatePlayer(player.id)
         } else {
           ball.x -= bColl.normal.x * bColl.penetration
@@ -307,7 +308,7 @@ export class GameEngine {
     }
   }
 
-  update() {
+  update(dt) {
     if (this.state !== GAME_STATE.PLAYING) return
 
     this.updatePlayerInput()
@@ -316,8 +317,8 @@ export class GameEngine {
       this.updateAI(i)
     }
 
-    this.updatePlayers()
-    this.updateBall()
+    this.updatePlayers(dt)
+    this.updateBall(dt)
   }
 
   draw() {
@@ -519,7 +520,9 @@ export class GameEngine {
     const deltaTime = timestamp - this.lastTime
     this.lastTime = timestamp
 
-    this.update()
+    const dt = Math.min(deltaTime / 16.67, 3)
+
+    this.update(dt)
     this.draw()
 
     this.animationId = requestAnimationFrame(this.gameLoop)
@@ -539,6 +542,7 @@ export class GameEngine {
 
   destroy() {
     this.stop()
-    window.removeEventListener('keydown', this.setupInput)
+    window.removeEventListener('keydown', this._onKeyDown)
+    window.removeEventListener('keyup', this._onKeyUp)
   }
 }
