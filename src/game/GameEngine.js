@@ -1,55 +1,94 @@
 import {
   COURT_RADIUS,
   BALL_RADIUS,
+  BALL_BIG_RADIUS,
   BALL_FRICTION,
   BALL_MIN_SPEED,
   BALL_MAX_SPEED,
+  BALL_FAST_MAX_SPEED,
+  BALL_BOUNCE_DAMPING,
   PLAYER_RADIUS,
   PLAYER_SPEED,
   PLAYER_ARM_RANGE,
   PLAYER_HIT_POWER,
-  AI_REACTION_DELAY,
-  AI_MOVE_SPEED,
+  PLAYER_HIT_POWER_MAX,
+  AI_REACTION_DELAY_BASE,
+  AI_MOVE_SPEED_BASE,
+  AI_STRATEGY,
   PLAYER_COLORS,
   PLAYER_NAMES,
-  GAME_STATE
+  GAME_STATE,
+  COURT_THEME,
+  COURT_THEMES,
+  BALL_MODE,
+  MATCH_MODES,
+  MATCH_MODE
 } from './constants.js'
 import {
   getOctagonVertices,
   circleOctagonCollision,
   circleCircleCollision,
+  reflectVelocity,
   clamp,
   distance,
   normalize,
   randomInRange,
+  lerp,
+  angleBetween,
+  angleDiff,
+  getEvenSpacedPositions,
   getRandomPositionInOctagon
 } from './utils.js'
 
 export class GameEngine {
-  constructor(canvas, playerCount = 4, isHumanPlayer = true) {
+  constructor(canvas, options = {}) {
     this.canvas = canvas
     this.ctx = canvas.getContext('2d')
     this.cx = canvas.width / 2
     this.cy = canvas.height / 2
 
-    this.playerCount = playerCount
-    this.isHumanPlayer = isHumanPlayer
+    this.playerCount = options.playerCount ?? 4
+    this.isHumanPlayer = options.isHumanPlayer ?? true
+    this.courtTheme = options.courtTheme ?? COURT_THEME.CLASSIC
+    this.ballMode = options.ballMode ?? BALL_MODE.NORMAL
+    this.matchMode = options.matchMode ?? MATCH_MODE.SINGLE
+
     this.state = GAME_STATE.MENU
     this.winner = null
     this.round = 1
+    this.roundScores = {}
 
     this.octagonVertices = getOctagonVertices(this.cx, this.cy, COURT_RADIUS)
     this.players = []
     this.eliminatedPlayers = []
-    this.ball = null
+    this.balls = []
     this.keys = {}
     this.animationId = null
     this.lastTime = 0
 
     this.hitCooldowns = {}
     this.aiStates = {}
+    this.particles = []
+    this._onKeyDown = null
+    this._onKeyUp = null
 
     this.setupInput()
+  }
+
+  get theme() {
+    return COURT_THEMES[this.courtTheme] || COURT_THEMES[COURT_THEME.CLASSIC]
+  }
+
+  get ballRadius() {
+    return this.ballMode === BALL_MODE.BIG ? BALL_BIG_RADIUS : BALL_RADIUS
+  }
+
+  get ballMaxSpeed() {
+    return this.ballMode === BALL_MODE.FAST ? BALL_FAST_MAX_SPEED : BALL_MAX_SPEED
+  }
+
+  get matchConfig() {
+    return MATCH_MODES[this.matchMode] || MATCH_MODES[MATCH_MODE.SINGLE]
   }
 
   setupInput() {
@@ -57,6 +96,7 @@ export class GameEngine {
       this.keys[e.key.toLowerCase()] = true
       if (e.key === ' ' && this.state === GAME_STATE.PLAYING) {
         this.tryHitBall(0)
+        e.preventDefault()
       }
     }
     this._onKeyUp = (e) => {
@@ -70,21 +110,22 @@ export class GameEngine {
     this.players = []
     this.eliminatedPlayers = []
     this.winner = null
+    this.balls = []
     this.hitCooldowns = {}
     this.aiStates = {}
+    this.particles = []
+
+    const strategies = Object.values(AI_STRATEGY)
+    const positions = getEvenSpacedPositions(this.cx, this.cy, this.playerCount, COURT_RADIUS * 0.72)
 
     for (let i = 0; i < this.playerCount; i++) {
-      const angle = (Math.PI * 2 * i) / this.playerCount - Math.PI / 2
-      const r = COURT_RADIUS * 0.6
-      const pos = {
-        x: this.cx + r * Math.cos(angle),
-        y: this.cy + r * Math.sin(angle)
-      }
+      const pos = positions[i]
+      const strategy = strategies[i % strategies.length]
 
       const player = {
         id: i,
-        name: PLAYER_NAMES[i],
-        color: PLAYER_COLORS[i],
+        name: PLAYER_NAMES[i % PLAYER_NAMES.length],
+        color: PLAYER_COLORS[i % PLAYER_COLORS.length],
         x: pos.x,
         y: pos.y,
         vx: 0,
@@ -93,48 +134,125 @@ export class GameEngine {
         isHuman: i === 0 && this.isHumanPlayer,
         eliminated: false,
         facing: 0,
-        armSwing: 0
+        armSwing: 0,
+        strategy,
+        wins: this.roundScores[i] || 0
       }
 
       this.players.push(player)
       this.hitCooldowns[i] = 0
       this.aiStates[i] = {
-        targetAngle: 0,
-        reactionTimer: Math.floor(Math.random() * AI_REACTION_DELAY),
-        moveDirection: { x: 0, y: 0 }
+        reactionTimer: Math.floor(Math.random() * AI_REACTION_DELAY_BASE) + 5,
+        moveDirection: { x: 0, y: 0 },
+        targetBall: null,
+        dodgeDirection: null,
+        dodgeTimer: 0
       }
     }
 
-    this.ball = {
-      x: this.cx,
-      y: this.cy,
-      vx: randomInRange(-3, 3),
-      vy: randomInRange(-3, 3),
-      radius: BALL_RADIUS,
-      lastHitBy: null,
-      groundBounces: 0
-    }
-
+    this.spawnBalls()
     this.state = GAME_STATE.PLAYING
   }
 
-  tryHitBall(playerId) {
+  spawnBalls() {
+    const count = this.ballMode === BALL_MODE.DOUBLE ? 2 : 1
+    const r = this.ballRadius
+
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count - Math.PI / 2
+      const dist = COURT_RADIUS * 0.25
+      this.balls.push({
+        id: i,
+        x: this.cx + Math.cos(angle) * dist,
+        y: this.cy + Math.sin(angle) * dist,
+        vx: randomInRange(-4, 4),
+        vy: randomInRange(-4, 4),
+        radius: r,
+        lastHitBy: null,
+        bounceCount: 0
+      })
+    }
+  }
+
+  tryHitBall(playerId, ballIndex = null) {
     if (this.hitCooldowns[playerId] > 0) return
 
     const player = this.players[playerId]
     if (!player || player.eliminated) return
 
-    const dist = distance(player.x, player.y, this.ball.x, this.ball.y)
-    if (dist > PLAYER_ARM_RANGE + this.ball.radius) return
+    let targetIdx = ballIndex
+    if (targetIdx === null) {
+      let closestDist = Infinity
+      for (let i = 0; i < this.balls.length; i++) {
+        const b = this.balls[i]
+        const d = distance(player.x, player.y, b.x, b.y)
+        if (d < closestDist) {
+          closestDist = d
+          targetIdx = i
+        }
+      }
+    }
 
-    const dir = normalize(this.ball.x - player.x, this.ball.y - player.y)
-    const power = PLAYER_HIT_POWER + Math.random() * 4
+    const ball = this.balls[targetIdx]
+    if (!ball) return
 
-    this.ball.vx = dir.x * power
-    this.ball.vy = dir.y * power
-    this.ball.lastHitBy = playerId
-    this.hitCooldowns[playerId] = 20
-    player.armSwing = 10
+    const dist = distance(player.x, player.y, ball.x, ball.y)
+    if (dist > PLAYER_ARM_RANGE + ball.radius) return
+
+    const dir = normalize(ball.x - player.x, ball.y - player.y)
+    const power = PLAYER_HIT_POWER + Math.random() * (PLAYER_HIT_POWER_MAX - PLAYER_HIT_POWER)
+
+    ball.vx = dir.x * power
+    ball.vy = dir.y * power
+    ball.lastHitBy = playerId
+    this.hitCooldowns[playerId] = 22
+    player.armSwing = 12
+
+    this.spawnHitParticles(ball.x, ball.y, player.color)
+  }
+
+  spawnHitParticles(x, y, color) {
+    for (let i = 0; i < 8; i++) {
+      const angle = Math.random() * Math.PI * 2
+      const speed = randomInRange(2, 5)
+      this.particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 30,
+        maxLife: 30,
+        color,
+        size: randomInRange(2, 5)
+      })
+    }
+  }
+
+  spawnEliminationParticles(x, y, color) {
+    for (let i = 0; i < 20; i++) {
+      const angle = Math.random() * Math.PI * 2
+      const speed = randomInRange(3, 7)
+      this.particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 45,
+        maxLife: 45,
+        color,
+        size: randomInRange(3, 6)
+      })
+    }
+  }
+
+  updateParticles(dt) {
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i]
+      p.x += p.vx * dt
+      p.y += p.vy * dt
+      p.vx *= 0.94
+      p.vy *= 0.94
+      p.life -= dt
+      if (p.life <= 0) this.particles.splice(i, 1)
+    }
   }
 
   updatePlayerInput() {
@@ -153,9 +271,50 @@ export class GameEngine {
       human.vy = norm.y * PLAYER_SPEED
       human.facing = Math.atan2(dy, dx)
     } else {
-      human.vx *= 0.8
-      human.vy *= 0.8
+      human.vx *= 0.78
+      human.vy *= 0.78
     }
+  }
+
+  getAIMoveSpeed(strategy) {
+    switch (strategy) {
+      case AI_STRATEGY.AGGRESSIVE: return AI_MOVE_SPEED_BASE * 1.15
+      case AI_STRATEGY.DEFENSIVE: return AI_MOVE_SPEED_BASE * 0.85
+      default: return AI_MOVE_SPEED_BASE
+    }
+  }
+
+  getAIReactionDelay(strategy) {
+    switch (strategy) {
+      case AI_STRATEGY.AGGRESSIVE: return Math.floor(AI_REACTION_DELAY_BASE * 0.7)
+      case AI_STRATEGY.DEFENSIVE: return Math.floor(AI_REACTION_DELAY_BASE * 1.2)
+      default: return AI_REACTION_DELAY_BASE
+    }
+  }
+
+  findThreateningBall(player) {
+    let closestBall = null
+    let closestTime = Infinity
+
+    for (const ball of this.balls) {
+      if (ball.lastHitBy === player.id) continue
+      const dx = ball.x - player.x
+      const dy = ball.y - player.y
+      const dist = Math.sqrt(dx * dx + dy * dy)
+      const relativeVx = ball.vx
+      const relativeVy = ball.vy
+      const dotProduct = dx * relativeVx + dy * relativeVy
+
+      if (dotProduct < 0) {
+        const approachSpeed = Math.sqrt(relativeVx * relativeVx + relativeVy * relativeVy)
+        const timeToImpact = dist / Math.max(approachSpeed, 1)
+        if (timeToImpact < closestTime && dist < COURT_RADIUS * 0.7) {
+          closestTime = timeToImpact
+          closestBall = ball
+        }
+      }
+    }
+    return closestBall
   }
 
   updateAI(playerId) {
@@ -165,34 +324,103 @@ export class GameEngine {
     const state = this.aiStates[playerId]
     state.reactionTimer--
 
-    if (state.reactionTimer <= 0) {
-      state.reactionTimer = Math.floor(Math.random() * AI_REACTION_DELAY) + 5
+    if (state.reactionTimer > 0) return
+    state.reactionTimer = this.getAIReactionDelay(player.strategy) + Math.floor(Math.random() * 4)
 
-      const ball = this.ball
-      const toBall = normalize(ball.x - player.x, ball.y - player.y)
-      const distToBall = distance(player.x, player.y, ball.x, ball.y)
+    const strategy = player.strategy
+    const moveSpeed = this.getAIMoveSpeed(strategy)
 
-      const toCenter = normalize(this.cx - player.x, this.cy - player.y)
+    if (state.dodgeTimer > 0) {
+      state.dodgeTimer--
+      if (state.dodgeDirection) {
+        player.vx = state.dodgeDirection.x * moveSpeed * 1.3
+        player.vy = state.dodgeDirection.y * moveSpeed * 1.3
+      }
+      return
+    }
 
-      if (distToBall > PLAYER_ARM_RANGE + 30) {
-        state.moveDirection = toBall
+    if (strategy === AI_STRATEGY.DEFENSIVE) {
+      const threat = this.findThreateningBall(player)
+      if (threat && distance(player.x, player.y, threat.x, threat.y) < 120) {
+        const perpX = -threat.vy
+        const perpY = threat.vx
+        const norm = normalize(perpX, perpY)
+        state.dodgeDirection = norm
+        state.dodgeTimer = 12
+        player.vx = norm.x * moveSpeed * 1.4
+        player.vy = norm.y * moveSpeed * 1.4
+        return
+      }
+    }
+
+    let nearestBall = null
+    let nearestDist = Infinity
+    for (const ball of this.balls) {
+      const d = distance(player.x, player.y, ball.x, ball.y)
+      if (d < nearestDist) {
+        nearestDist = d
+        nearestBall = ball
+      }
+    }
+
+    if (!nearestBall) return
+
+    let targetDir
+    const hitRange = PLAYER_ARM_RANGE + nearestBall.radius + 10
+
+    if (strategy === AI_STRATEGY.AGGRESSIVE) {
+      const toBall = normalize(nearestBall.x - player.x, nearestBall.y - player.y)
+      if (nearestDist > hitRange) {
+        targetDir = toBall
       } else {
-        state.moveDirection = toCenter
-        state.moveDirection.x += randomInRange(-0.3, 0.3)
-        state.moveDirection.y += randomInRange(-0.3, 0.3)
-        state.moveDirection = normalize(state.moveDirection.x, state.moveDirection.y)
+        targetDir = toBall
       }
 
-      if (distToBall < PLAYER_ARM_RANGE + this.ball.radius + 5 && this.hitCooldowns[playerId] <= 0) {
+      if (nearestDist < hitRange + 20 && this.hitCooldowns[playerId] <= 0) {
+        this.tryHitBall(playerId)
+      }
+    } else if (strategy === AI_STRATEGY.DEFENSIVE) {
+      const toCenter = normalize(this.cx - player.x, this.cy - player.y)
+      const toBall = normalize(nearestBall.x - player.x, nearestBall.y - player.y)
+
+      if (nearestDist < 100) {
+        targetDir = normalize(-toBall.x + toCenter.x * 0.5, -toBall.y + toCenter.y * 0.5)
+      } else if (nearestDist > 200) {
+        targetDir = toCenter
+      } else {
+        targetDir = toCenter
+      }
+
+      if (nearestDist < hitRange && this.hitCooldowns[playerId] <= 0) {
+        this.tryHitBall(playerId)
+      }
+    } else {
+      const toBall = normalize(nearestBall.x - player.x, nearestBall.y - player.y)
+      const toCenter = normalize(this.cx - player.x, this.cy - player.y)
+
+      if (nearestDist > hitRange + 20) {
+        targetDir = toBall
+      } else if (nearestDist < hitRange - 10) {
+        targetDir = normalize(-toBall.x + toCenter.x * 0.3, -toBall.y + toCenter.y * 0.3)
+      } else {
+        targetDir = normalize(toBall.x * 0.6 + toCenter.x * 0.4, toBall.y * 0.6 + toCenter.y * 0.4)
+      }
+
+      if (nearestDist < hitRange && this.hitCooldowns[playerId] <= 0 && Math.random() < 0.35) {
         this.tryHitBall(playerId)
       }
     }
 
-    player.vx = state.moveDirection.x * AI_MOVE_SPEED
-    player.vy = state.moveDirection.y * AI_MOVE_SPEED
+    const noiseX = randomInRange(-0.15, 0.15)
+    const noiseY = randomInRange(-0.15, 0.15)
+    state.moveDirection = normalize(targetDir.x + noiseX, targetDir.y + noiseY)
+
+    player.vx = state.moveDirection.x * moveSpeed
+    player.vy = state.moveDirection.y * moveSpeed
 
     if (Math.abs(player.vx) > 0.1 || Math.abs(player.vy) > 0.1) {
-      player.facing = Math.atan2(player.vy, player.vx)
+      const targetFacing = Math.atan2(state.moveDirection.y, state.moveDirection.x)
+      player.facing = lerp(player.facing, targetFacing, 0.15)
     }
   }
 
@@ -207,8 +435,9 @@ export class GameEngine {
       if (collision.collided) {
         player.x += collision.normal.x * collision.penetration
         player.y += collision.normal.y * collision.penetration
-        player.vx *= -0.3
-        player.vy *= -0.3
+        const ref = reflectVelocity(player.vx, player.vy, collision.normal.x, collision.normal.y, 0.4)
+        player.vx = ref.vx
+        player.vy = ref.vy
       }
 
       for (const other of this.players) {
@@ -217,6 +446,8 @@ export class GameEngine {
         if (pColl.collided) {
           player.x -= pColl.normal.x * pColl.penetration * 0.5
           player.y -= pColl.normal.y * pColl.penetration * 0.5
+          other.x += pColl.normal.x * pColl.penetration * 0.5
+          other.y += pColl.normal.y * pColl.penetration * 0.5
         }
       }
 
@@ -224,60 +455,74 @@ export class GameEngine {
     }
 
     for (const id in this.hitCooldowns) {
-      if (this.hitCooldowns[id] > 0) this.hitCooldowns[id]--
+      if (this.hitCooldowns[id] > 0) this.hitCooldowns[id] -= dt
     }
   }
 
-  updateBall(dt) {
-    const ball = this.ball
+  updateBalls(dt) {
+    for (let bi = this.balls.length - 1; bi >= 0; bi--) {
+      const ball = this.balls[bi]
 
-    ball.vx *= Math.pow(BALL_FRICTION, dt)
-    ball.vy *= Math.pow(BALL_FRICTION, dt)
+      ball.vx *= Math.pow(BALL_FRICTION, dt)
+      ball.vy *= Math.pow(BALL_FRICTION, dt)
 
-    const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy)
-    if (speed < BALL_MIN_SPEED) {
-      ball.vx += randomInRange(-0.5, 0.5)
-      ball.vy += randomInRange(-0.5, 0.5)
-    }
-    if (speed > BALL_MAX_SPEED) {
-      ball.vx = (ball.vx / speed) * BALL_MAX_SPEED
-      ball.vy = (ball.vy / speed) * BALL_MAX_SPEED
-    }
+      const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy)
+      if (speed < BALL_MIN_SPEED) {
+        ball.vx += randomInRange(-0.5, 0.5) * dt
+        ball.vy += randomInRange(-0.5, 0.5) * dt
+      }
+      if (speed > this.ballMaxSpeed) {
+        ball.vx = (ball.vx / speed) * this.ballMaxSpeed
+        ball.vy = (ball.vy / speed) * this.ballMaxSpeed
+      }
 
-    ball.x += ball.vx * dt
-    ball.y += ball.vy * dt
+      ball.x += ball.vx * dt
+      ball.y += ball.vy * dt
 
-    const collision = circleOctagonCollision(ball.x, ball.y, ball.radius, this.octagonVertices)
-    if (collision.collided) {
-      ball.x += collision.normal.x * collision.penetration
-      ball.y += collision.normal.y * collision.penetration
+      const collision = circleOctagonCollision(ball.x, ball.y, ball.radius, this.octagonVertices)
+      if (collision.collided) {
+        ball.x += collision.normal.x * collision.penetration
+        ball.y += collision.normal.y * collision.penetration
+        const ref = reflectVelocity(ball.vx, ball.vy, collision.normal.x, collision.normal.y, BALL_BOUNCE_DAMPING)
+        ball.vx = ref.vx
+        ball.vy = ref.vy
+        ball.bounceCount++
+      }
 
-      const dot = ball.vx * collision.normal.x + ball.vy * collision.normal.y
-      ball.vx -= 2 * dot * collision.normal.x
-      ball.vy -= 2 * dot * collision.normal.y
-      ball.vx *= 0.9
-      ball.vy *= 0.9
-      ball.groundBounces++
-    }
+      for (const player of this.players) {
+        if (player.eliminated) continue
 
-    for (const player of this.players) {
-      if (player.eliminated) continue
+        const bColl = circleCircleCollision(ball.x, ball.y, ball.radius, player.x, player.y, player.radius)
+        if (bColl.collided) {
+          const kneeY = player.y + player.radius * 0.62
 
-      const bColl = circleCircleCollision(ball.x, ball.y, ball.radius, player.x, player.y, player.radius)
-      if (bColl.collided) {
-        const kneeThreshold = player.radius * 0.65
+          if (ball.y > kneeY && ball.lastHitBy !== player.id) {
+            this.spawnEliminationParticles(player.x, player.y, player.color)
+            this.eliminatePlayer(player.id)
+          } else {
+            ball.x -= bColl.normal.x * bColl.penetration
+            ball.y -= bColl.normal.y * bColl.penetration
+            const ref = reflectVelocity(ball.vx, ball.vy, bColl.normal.x, bColl.normal.y, 0.8)
+            ball.vx = ref.vx
+            ball.vy = ref.vy
+          }
+        }
+      }
 
-        if (ball.y > player.y + kneeThreshold && ball.lastHitBy !== player.id) {
-          this.eliminatePlayer(player.id)
-        } else {
-          ball.x -= bColl.normal.x * bColl.penetration
-          ball.y -= bColl.normal.y * bColl.penetration
-
-          const dot = ball.vx * bColl.normal.x + ball.vy * bColl.normal.y
-          ball.vx -= 2 * dot * bColl.normal.x
-          ball.vy -= 2 * dot * bColl.normal.y
-          ball.vx *= 0.7
-          ball.vy *= 0.7
+      for (let bj = 0; bj < bi; bj++) {
+        const other = this.balls[bj]
+        const bbColl = circleCircleCollision(ball.x, ball.y, ball.radius, other.x, other.y, other.radius)
+        if (bbColl.collided) {
+          const v1 = { x: ball.vx, y: ball.vy }
+          const v2 = { x: other.vx, y: other.vy }
+          ball.vx = v2.x
+          ball.vy = v2.y
+          other.vx = v1.x
+          other.vy = v1.y
+          ball.x -= bbColl.normal.x * bbColl.penetration * 0.5
+          ball.y -= bbColl.normal.y * bbColl.penetration * 0.5
+          other.x += bbColl.normal.x * bbColl.penetration * 0.5
+          other.y += bbColl.normal.y * bbColl.penetration * 0.5
         }
       }
     }
@@ -290,22 +535,48 @@ export class GameEngine {
     player.eliminated = true
     this.eliminatedPlayers.push(player)
 
-    const angle = (Math.PI * 2 * this.eliminatedPlayers.length) / Math.max(this.playerCount, 8)
-    const spectatorRadius = COURT_RADIUS + 80
+    const angle = (Math.PI * 2 * this.eliminatedPlayers.length) / Math.max(this.playerCount + 1, 8) + Math.PI
+    const spectatorRadius = COURT_RADIUS + 70
     player.x = this.cx + spectatorRadius * Math.cos(angle)
     player.y = this.cy + spectatorRadius * Math.sin(angle)
     player.vx = 0
     player.vy = 0
 
-    this.checkWinner()
+    this.checkRoundEnd()
   }
 
-  checkWinner() {
+  checkRoundEnd() {
     const alive = this.players.filter(p => !p.eliminated)
     if (alive.length <= 1) {
       this.winner = alive[0] || null
-      this.state = GAME_STATE.GAME_OVER
+      if (this.winner) {
+        this.winner.wins = (this.winner.wins || 0) + 1
+        this.roundScores[this.winner.id] = this.winner.wins
+      }
+
+      const winsNeeded = Math.ceil(this.matchConfig.rounds / 2)
+      const hasMatchWinner = this.players.some(p => p.wins >= winsNeeded)
+
+      if (hasMatchWinner || this.round >= this.matchConfig.rounds) {
+        let topWins = 0
+        let matchWinner = null
+        for (const p of this.players) {
+          if ((p.wins || 0) > topWins) {
+            topWins = p.wins || 0
+            matchWinner = p
+          }
+        }
+        this.winner = matchWinner
+        this.state = GAME_STATE.GAME_OVER
+      } else {
+        this.state = GAME_STATE.ROUND_END
+      }
     }
+  }
+
+  nextRound() {
+    this.round++
+    this.initGame()
   }
 
   update(dt) {
@@ -318,7 +589,8 @@ export class GameEngine {
     }
 
     this.updatePlayers(dt)
-    this.updateBall(dt)
+    this.updateBalls(dt)
+    this.updateParticles(dt)
   }
 
   draw() {
@@ -328,11 +600,13 @@ export class GameEngine {
     this.drawCourt()
     this.drawSpectatorArea()
     this.drawPlayers()
-    this.drawBall()
+    this.drawBalls()
+    this.drawParticles()
   }
 
   drawCourt() {
     const ctx = this.ctx
+    const theme = this.theme
 
     ctx.save()
     ctx.beginPath()
@@ -343,24 +617,31 @@ export class GameEngine {
     ctx.closePath()
 
     const gradient = ctx.createRadialGradient(this.cx, this.cy, 0, this.cx, this.cy, COURT_RADIUS)
-    gradient.addColorStop(0, '#4ade80')
-    gradient.addColorStop(0.7, '#22c55e')
-    gradient.addColorStop(1, '#16a34a')
+    gradient.addColorStop(0, theme.courtGradient[0])
+    gradient.addColorStop(0.7, theme.courtGradient[1])
+    gradient.addColorStop(1, theme.courtGradient[2])
     ctx.fillStyle = gradient
     ctx.fill()
 
-    ctx.strokeStyle = '#15803d'
-    ctx.lineWidth = 3
+    ctx.strokeStyle = theme.courtBorder
+    ctx.lineWidth = 4
     ctx.stroke()
 
+    if (this.courtTheme === COURT_THEME.NEON) {
+      ctx.shadowColor = theme.courtBorder
+      ctx.shadowBlur = 20
+      ctx.stroke()
+      ctx.shadowBlur = 0
+    }
+
     ctx.beginPath()
-    ctx.arc(this.cx, this.cy, 5, 0, Math.PI * 2)
-    ctx.fillStyle = '#166534'
+    ctx.arc(this.cx, this.cy, 7, 0, Math.PI * 2)
+    ctx.fillStyle = theme.centerDot
     ctx.fill()
 
-    ctx.strokeStyle = 'rgba(22, 101, 52, 0.2)'
+    ctx.strokeStyle = theme.lineColor
     ctx.lineWidth = 1
-    for (let r = 60; r < COURT_RADIUS; r += 60) {
+    for (let r = 64; r < COURT_RADIUS; r += 64) {
       ctx.beginPath()
       for (let i = 0; i < this.octagonVertices.length; i++) {
         const v = this.octagonVertices[i]
@@ -379,19 +660,18 @@ export class GameEngine {
 
   drawSpectatorArea() {
     const ctx = this.ctx
+    const theme = this.theme
     ctx.save()
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)'
+    ctx.strokeStyle = theme.spectatorLine
     ctx.lineWidth = 2
-    ctx.setLineDash([5, 5])
+    ctx.setLineDash([6, 6])
     ctx.beginPath()
-    ctx.arc(this.cx, this.cy, COURT_RADIUS + 60, 0, Math.PI * 2)
+    ctx.arc(this.cx, this.cy, COURT_RADIUS + 55, 0, Math.PI * 2)
     ctx.stroke()
     ctx.restore()
   }
 
   drawPlayers() {
-    const ctx = this.ctx
-
     for (const player of this.eliminatedPlayers) {
       this.drawPlayer(player, true)
     }
@@ -410,9 +690,9 @@ export class GameEngine {
     if (!isSpectator) {
       ctx.beginPath()
       ctx.arc(0, 0, PLAYER_ARM_RANGE, 0, Math.PI * 2)
-      ctx.fillStyle = player.color + '15'
+      ctx.fillStyle = player.color + '18'
       ctx.fill()
-      ctx.strokeStyle = player.color + '40'
+      ctx.strokeStyle = player.color + '50'
       ctx.lineWidth = 1
       ctx.stroke()
     }
@@ -423,11 +703,11 @@ export class GameEngine {
     ctx.arc(0, 0, player.radius, 0, Math.PI * 2)
 
     if (isSpectator) {
-      ctx.globalAlpha = 0.45
+      ctx.globalAlpha = 0.4
       ctx.fillStyle = player.color
     } else {
       const gradient = ctx.createRadialGradient(-5, -5, 0, 0, 0, player.radius)
-      gradient.addColorStop(0, this.lightenColor(player.color, 30))
+      gradient.addColorStop(0, this.lightenColor(player.color, 40))
       gradient.addColorStop(1, player.color)
       ctx.fillStyle = gradient
     }
@@ -438,66 +718,118 @@ export class GameEngine {
     ctx.stroke()
     ctx.globalAlpha = 1
 
-    const armAngle = player.armSwing > 0 ? -0.5 + (player.armSwing / 10) * 1.0 : -0.3
+    const swingProgress = player.armSwing > 0 ? player.armSwing / 12 : 0
+    const armAngle = -0.35 - swingProgress * 1.1
     ctx.beginPath()
     ctx.moveTo(0, 0)
-    const armLen = PLAYER_ARM_RANGE * 0.7
-    ctx.lineTo(Math.cos(armAngle) * armLen, Math.sin(armAngle) * armLen)
+    const armLen = PLAYER_ARM_RANGE * 0.72
+    const handX = Math.cos(armAngle) * armLen
+    const handY = Math.sin(armAngle) * armLen
+    ctx.lineTo(handX, handY)
     ctx.strokeStyle = player.color
-    ctx.lineWidth = 5
+    ctx.lineWidth = 6
     ctx.lineCap = 'round'
     ctx.stroke()
 
     ctx.beginPath()
-    ctx.arc(Math.cos(armAngle) * armLen, Math.sin(armAngle) * armLen, 6, 0, Math.PI * 2)
-    ctx.fillStyle = this.lightenColor(player.color, 20)
+    ctx.arc(handX, handY, 7, 0, Math.PI * 2)
+    ctx.fillStyle = this.lightenColor(player.color, 25)
     ctx.fill()
+    ctx.strokeStyle = '#ffffff'
+    ctx.lineWidth = 1
+    ctx.stroke()
 
     ctx.restore()
 
     ctx.save()
-    ctx.fillStyle = isSpectator ? 'rgba(255,255,255,0.5)' : '#ffffff'
+    ctx.fillStyle = isSpectator ? 'rgba(255,255,255,0.45)' : '#ffffff'
     ctx.font = 'bold 12px Microsoft YaHei'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
-    ctx.fillText(player.name, player.x, player.y + player.radius + 5)
+    ctx.fillText(player.name, player.x, player.y + player.radius + 6)
+    if (!isSpectator) {
+      ctx.fillStyle = 'rgba(255,255,255,0.7)'
+      ctx.font = '10px Microsoft YaHei'
+      const strategyLabels = { [AI_STRATEGY.AGGRESSIVE]: '进攻', [AI_STRATEGY.DEFENSIVE]: '防守', [AI_STRATEGY.BALANCED]: '均衡' }
+      const label = player.isHuman ? '你' : (strategyLabels[player.strategy] || '')
+      if (label) ctx.fillText(label, player.x, player.y + player.radius + 20)
+      if (player.wins > 0) {
+        ctx.fillStyle = '#fbbf24'
+        ctx.font = 'bold 11px Microsoft YaHei'
+        ctx.fillText('★'.repeat(player.wins), player.x, player.y - player.radius - 16)
+      }
+    }
     ctx.restore()
   }
 
-  drawBall() {
-    if (!this.ball) return
+  drawBalls() {
+    const theme = this.theme
+    for (const ball of this.balls) {
+      this.drawBall(ball, theme)
+    }
+  }
+
+  drawBall(ball, theme) {
     const ctx = this.ctx
-    const ball = this.ball
+    const colors = theme.ballColors
 
     ctx.save()
     ctx.translate(ball.x, ball.y)
 
     ctx.beginPath()
     ctx.arc(3, 3, ball.radius, 0, Math.PI * 2)
-    ctx.fillStyle = 'rgba(0,0,0,0.25)'
+    ctx.fillStyle = 'rgba(0,0,0,0.28)'
     ctx.fill()
 
     ctx.beginPath()
     ctx.arc(0, 0, ball.radius, 0, Math.PI * 2)
     const gradient = ctx.createRadialGradient(-4, -4, 0, 0, 0, ball.radius)
-    gradient.addColorStop(0, '#fca5a5')
-    gradient.addColorStop(0.5, '#ef4444')
-    gradient.addColorStop(1, '#b91c1c')
+    gradient.addColorStop(0, colors[0])
+    gradient.addColorStop(0.5, colors[1])
+    gradient.addColorStop(1, colors[2])
     ctx.fillStyle = gradient
     ctx.fill()
 
-    ctx.strokeStyle = '#7f1d1d'
+    ctx.strokeStyle = colors[3]
     ctx.lineWidth = 2
     ctx.stroke()
 
+    if (this.ballMode === BALL_MODE.FAST) {
+      ctx.shadowColor = colors[1]
+      ctx.shadowBlur = 12
+      ctx.stroke()
+      ctx.shadowBlur = 0
+    }
+
     ctx.beginPath()
     ctx.moveTo(-ball.radius * 0.8, 0)
-    ctx.quadraticCurveTo(0, -ball.radius * 0.4, ball.radius * 0.8, 0)
-    ctx.strokeStyle = 'rgba(127, 29, 29, 0.6)'
+    ctx.quadraticCurveTo(0, -ball.radius * 0.45, ball.radius * 0.8, 0)
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)'
     ctx.lineWidth = 1.5
     ctx.stroke()
 
+    ctx.beginPath()
+    ctx.moveTo(-ball.radius * 0.5, ball.radius * 0.3)
+    ctx.quadraticCurveTo(0, ball.radius * 0.1, ball.radius * 0.5, ball.radius * 0.3)
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
     ctx.restore()
+  }
+
+  drawParticles() {
+    const ctx = this.ctx
+    for (const p of this.particles) {
+      const alpha = p.life / p.maxLife
+      ctx.save()
+      ctx.globalAlpha = alpha
+      ctx.fillStyle = p.color
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, p.size * alpha, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+    }
   }
 
   lightenColor(hex, amount) {
@@ -519,7 +851,6 @@ export class GameEngine {
   gameLoop = (timestamp) => {
     const deltaTime = timestamp - this.lastTime
     this.lastTime = timestamp
-
     const dt = Math.min(deltaTime / 16.67, 3)
 
     this.update(dt)
@@ -542,7 +873,7 @@ export class GameEngine {
 
   destroy() {
     this.stop()
-    window.removeEventListener('keydown', this._onKeyDown)
-    window.removeEventListener('keyup', this._onKeyUp)
+    if (this._onKeyDown) window.removeEventListener('keydown', this._onKeyDown)
+    if (this._onKeyUp) window.removeEventListener('keyup', this._onKeyUp)
   }
 }
